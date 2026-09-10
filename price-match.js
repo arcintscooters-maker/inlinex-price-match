@@ -37,6 +37,14 @@ const JP_DEFAULT_MARKUP = 1.20;   // 20% markup for JP market
 const CA_DEFAULT_MARKUP = 1.18;   // 18% markup for CA market
 const NZ_DEFAULT_MARKUP = 1.20;   // 20% markup for NZ market
 
+// --- Safety rails on what may be published --------------------------------
+// 2026-09-10: the AU list carried AUD 16.27 for the Undercover RAW Pro RTR
+// *pack of 4* because a competitor sells that wheel SINGLY. The pack costs us
+// ~SGD 25, so every AU sale lost money. Nothing in this service checked cost.
+const MIN_MARGIN_MULTIPLE = 1.15; // never publish below landed cost x this
+const SKIP_PACK_LISTINGS = true;  // competitor pages rarely state pack size,
+                                  // so a "Pack of N" match is not like-for-like
+
 // Load per-product shipping overrides
 const shippingOverridesFile = path.join(__dirname, 'shipping-overrides.json');
 const shippingOverrides = loadJSON(shippingOverridesFile) || { overrides: {} };
@@ -655,6 +663,90 @@ async function main() {
   log('MAIN', `  CA updates: ${caPriceUpdates.length}`);
   log('MAIN', `  NZ updates: ${nzPriceUpdates.length}`);
   log('MAIN', `  Skipped (already cheaper): ${priceChanges.filter(c => c.skipped).length}`);
+
+  // ==========================================
+  // 5b. Safety rails: cost floor + pack listings
+  // ==========================================
+  // A matched competitor price is only as good as the assumption that we are
+  // selling the same thing. Two ways that breaks, both seen live:
+  //   - the competitor sells a wheel singly, we sell a pack of 4
+  //   - our recorded cost is stale or wrong, so nothing catches a silly price
+  // The floor is expressed in each market's own currency without needing an FX
+  // table: the MEDIAN of (market price / base SGD price) across every product
+  // is that market's effective rate. A median is used, not a mean, so the very
+  // rows we are trying to catch cannot drag the rate down.
+  {
+    const updateSets = [
+      ['US', usPriceUpdates], ['AU', auPriceUpdates], ['ID', idPriceUpdates],
+      ['PH', phPriceUpdates], ['JP', jpPriceUpdates], ['CA', caPriceUpdates],
+      ['NZ', nzPriceUpdates],
+    ].filter(([, arr]) => arr.length > 0);
+
+    if (updateSets.length > 0) {
+      const baseSgd = {}, titleOf = {};
+      for (const prod of filteredProducts) {
+        for (const v of prod.variants || []) {
+          const gid = `gid://shopify/ProductVariant/${v.id}`;
+          baseSgd[gid] = Number(v.price);
+          titleOf[gid] = `${prod.title} ${v.title || ''}`;
+        }
+      }
+
+      const effective = { US: usFixedPrices, AU: auFixedPrices, ID: idFixedPrices,
+                          PH: phFixedPrices, JP: jpFixedPrices, CA: caFixedPrices, NZ: nzFixedPrices };
+      const medianRate = (market) => {
+        const ratios = [];
+        for (const [gid, mp] of Object.entries(effective[market] || {})) {
+          const base = baseSgd[gid];
+          if (base > 0 && mp > 0) ratios.push(mp / base);
+        }
+        if (ratios.length < 20) return null; // too thin to trust
+        ratios.sort((a, b) => a - b);
+        return ratios[Math.floor(ratios.length / 2)];
+      };
+
+      const gids = [...new Set(updateSets.flatMap(([, arr]) => arr.map(u => u.variantId)))];
+      log('MAIN', `Step 5b: cost floor over ${gids.length} variants...`);
+      let costs = {};
+      try {
+        costs = await shopify.getUnitCosts(gids);
+      } catch (e) {
+        log('MAIN', `WARNING: unit costs unavailable (${e.message}) - cost floor SKIPPED this run`);
+      }
+
+      let blockedCost = 0, blockedPack = 0, noCost = 0;
+      for (const [market, arr] of updateSets) {
+        const rate = medianRate(market);
+        if (rate) log('MAIN', `  ${market} implied rate ${rate.toFixed(4)} (median of ${Object.keys(effective[market] || {}).length})`);
+        const kept = [];
+        for (const u of arr) {
+          const title = titleOf[u.variantId] || '';
+          const reject = (why) => {
+            const c = priceChanges.find(c => c.variantGid === u.variantId && c.market === market);
+            if (c) { c.skipped = true; c.applied = false; c.skipReason = why; c.newPrice = c.oldPrice; }
+            log('MAIN', `  BLOCKED ${market} ${title.trim().slice(0, 60)} @ ${u.price} ${u.currency} - ${why}`);
+          };
+          if (SKIP_PACK_LISTINGS && /pack of\s*\d+/i.test(title)) {
+            blockedPack++; reject('pack listing, competitor price is not like-for-like'); continue;
+          }
+          const cost = costs[u.variantId];
+          if (!cost) { noCost++; kept.push(u); continue; } // no cost on file: leave behaviour unchanged
+          if (!rate) { kept.push(u); continue; }
+          const floor = cost * rate * MIN_MARGIN_MULTIPLE;
+          if (u.price < floor) {
+            blockedCost++;
+            reject(`below cost floor ${floor.toFixed(2)} ${u.currency} (cost SGD ${cost})`);
+            continue;
+          }
+          kept.push(u);
+        }
+        arr.length = 0;
+        arr.push(...kept);
+      }
+      log('MAIN', `Step 5b: blocked ${blockedCost} below-cost, ${blockedPack} pack listings` +
+                  (noCost ? `; ${noCost} variants had no cost on file and were left alone` : ''));
+    }
+  }
 
   // ==========================================
   // 6. Apply prices to Shopify
