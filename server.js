@@ -170,6 +170,10 @@ const server = http.createServer((req, res) => {
 
   // --- API Routes ---
 
+  // RETIRED 17 Sep 2026 (Adam). Closed 26 Dec 2026: this server had no login, so anybody could start a price run or reset a market's prices.
+  // Only /buybutton.txt above stays open, Powerslide collects it every Saturday. Everything else is refused.
+  res.writeHead(404, { 'Content-Type': 'text/plain' }); res.end('Not found'); return;
+
   // Trigger a run
   if (url.pathname === '/api/run' && req.method === 'POST') {
     let body = '';
